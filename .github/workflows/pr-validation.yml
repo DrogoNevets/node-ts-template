@@ -4,6 +4,11 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
 jobs:
   pr-validation:
     runs-on: ubuntu-latest
@@ -29,9 +34,11 @@ jobs:
         git merge-tree $(git merge-base HEAD ${{ github.event.pull_request.base.sha }}) HEAD ${{ github.event.pull_request.base.sha }} | grep -q "<<<<<" && exit 1 || exit 0
         
     - name: Run TypeScript compilation
+      id: typescript
       run: yarn build
       
     - name: Run linting with error reporting
+      id: lint
       run: |
         yarn lint 2>&1 | tee lint-results.txt
         if [ ${PIPESTATUS[0]} -ne 0 ]; then
@@ -42,6 +49,7 @@ jobs:
         fi
         
     - name: Run formatting check
+      id: format
       run: |
         yarn format:check 2>&1 | tee format-results.txt
         if [ ${PIPESTATUS[0]} -ne 0 ]; then
@@ -53,6 +61,7 @@ jobs:
         fi
         
     - name: Run tests with coverage
+      id: test
       run: |
         yarn test:ci 2>&1 | tee test-results.txt
         if [ ${PIPESTATUS[0]} -ne 0 ]; then
@@ -63,6 +72,7 @@ jobs:
         fi
         
     - name: Check coverage thresholds
+      id: coverage
       run: |
         coverage_lines=$(grep -oP 'Lines\s*:\s*\K[0-9.]+(?=%)' coverage/lcov-report/index.html | head -1)
         coverage_functions=$(grep -oP 'Functions\s*:\s*\K[0-9.]+(?=%)' coverage/lcov-report/index.html | head -1)
@@ -87,6 +97,7 @@ jobs:
         fi
         
     - name: Validate package.json
+      id: package
       run: |
         node -e "
           const pkg = require('./package.json');
@@ -115,31 +126,152 @@ jobs:
         script: |
           const fs = require('fs');
           
+          // Helper function to check if a file exists and read it
+          function safeReadFile(filename) {
+            try {
+              if (fs.existsSync(filename)) {
+                return fs.readFileSync(filename, 'utf8');
+              }
+            } catch (error) {
+              console.log(`Could not read file ${filename}: ${error.message}`);
+            }
+            return null;
+          }
+          
+          // Get step outcomes using context variables
+          const stepOutcomes = {
+            'typescript': '${{ steps.typescript.outcome }}',
+            'lint': '${{ steps.lint.outcome }}',
+            'format': '${{ steps.format.outcome }}',
+            'test': '${{ steps.test.outcome }}',
+            'coverage': '${{ steps.coverage.outcome }}',
+            'package': '${{ steps.package.outcome }}'
+          };
+          
+          // Helper function to determine step status
+          function getStepStatus(stepId, stepName) {
+            const outcome = stepOutcomes[stepId];
+            
+            if (outcome && outcome !== '' && !outcome.includes('{{')) {
+              return outcome === 'success' ? '✅ Passed' : 
+                     outcome === 'failure' ? '❌ Failed' : 
+                     outcome === 'skipped' ? '⏭️ Skipped' : 
+                     outcome === 'cancelled' ? '🚫 Cancelled' :
+                     '❓ Unknown';
+            }
+            
+            // Fallback: check output files for error messages
+            switch (stepId) {
+              case 'lint':
+                const lintResults = safeReadFile('lint-results.txt');
+                if (lintResults) {
+                  return lintResults.includes('❌ Linting failed') ? '❌ Failed' : '✅ Passed';
+                }
+                return '✅ Passed';
+                
+              case 'format':
+                const formatResults = safeReadFile('format-results.txt');
+                if (formatResults) {
+                  return formatResults.includes('❌ Code formatting check failed') ? '❌ Failed' : '✅ Passed';
+                }
+                return '✅ Passed';
+                
+              case 'test':
+                const testResults = safeReadFile('test-results.txt');
+                if (testResults) {
+                  return testResults.includes('❌ Tests failed') ? '❌ Failed' : '✅ Passed';
+                }
+                return '✅ Passed';
+                
+              case 'coverage':
+                // Check both test results for coverage message and step status
+                const testResultsForCoverage = safeReadFile('test-results.txt');
+                if (testResultsForCoverage) {
+                  return testResultsForCoverage.includes('❌ Coverage below 100% threshold') ? '❌ Failed' : '✅ Passed';
+                }
+                return '✅ Passed';
+                
+              default:
+                // For TypeScript compilation and package validation, if we reach here, they passed
+                return '✅ Passed';
+            }
+          }
+          
           let comment = '## 🤖 PR Validation Results\n\n';
           
-          const steps = [
-            { name: 'TypeScript Compilation', icon: '🔨' },
-            { name: 'Code Linting', icon: '🔍' },
-            { name: 'Code Formatting', icon: '💅' },
-            { name: 'Tests & Coverage', icon: '🧪' },
-            { name: 'Package Validation', icon: '📦' }
+          const checks = [
+            { name: 'TypeScript Compilation', stepId: 'typescript', icon: '🔨' },
+            { name: 'Code Linting', stepId: 'lint', icon: '🔍' },
+            { name: 'Code Formatting', stepId: 'format', icon: '💅' },
+            { name: 'Tests & Coverage', stepId: 'test', icon: '🧪' },
+            { name: 'Coverage Thresholds', stepId: 'coverage', icon: '📊' },
+            { name: 'Package Validation', stepId: 'package', icon: '📦' }
           ];
           
-          // This is a simplified version - in practice you'd parse the actual results
           comment += '| Check | Status |\n';
           comment += '|-------|--------|\n';
-          comment += '| 🔨 TypeScript Compilation | ✅ Passed |\n';
-          comment += '| 🔍 Code Linting | ✅ Passed |\n';
-          comment += '| 💅 Code Formatting | ✅ Passed |\n';
-          comment += '| 🧪 Tests & Coverage | ✅ Passed |\n';
-          comment += '| 📦 Package Validation | ✅ Passed |\n';
+          
+          let allPassed = true;
+          for (const check of checks) {
+            const status = getStepStatus(check.stepId, check.name);
+            comment += `| ${check.icon} ${check.name} | ${status} |\n`;
+            if (!status.includes('✅')) {
+              allPassed = false;
+            }
+          }
+          
+          // Add coverage details if available
+          try {
+            const coverageFile = 'coverage/lcov-report/index.html';
+            if (fs.existsSync(coverageFile)) {
+              const coverageContent = fs.readFileSync(coverageFile, 'utf8');
+              const lines = coverageContent.match(/Lines\s*:\s*([0-9.]+)%/);
+              const functions = coverageContent.match(/Functions\s*:\s*([0-9.]+)%/);
+              const branches = coverageContent.match(/Branches\s*:\s*([0-9.]+)%/);
+              const statements = coverageContent.match(/Statements\s*:\s*([0-9.]+)%/);
+              
+              if (lines || functions || branches || statements) {
+                comment += '\n### 📊 Coverage Details\n';
+                if (lines) comment += `- **Lines:** ${lines[1]}%\n`;
+                if (functions) comment += `- **Functions:** ${functions[1]}%\n`;
+                if (branches) comment += `- **Branches:** ${branches[1]}%\n`;
+                if (statements) comment += `- **Statements:** ${statements[1]}%\n`;
+              }
+            }
+          } catch (error) {
+            console.log('Could not read coverage details:', error.message);
+          }
+          
+          // Add TODO/FIXME summary
+          try {
+            const { execSync } = require('child_process');
+            const todos = execSync('grep -r "TODO\\|FIXME\\|XXX" src/ || true', { encoding: 'utf8' });
+            if (todos.trim()) {
+              comment += '\n### ⚠️ TODO/FIXME Comments Found\n';
+              comment += '```\n' + todos.trim() + '\n```\n';
+              comment += '*Consider resolving these before merging.*\n';
+            }
+          } catch (error) {
+            console.log('Could not check for TODO comments:', error.message);
+          }
           
           comment += '\n---\n';
+          if (allPassed) {
+            comment += '🎉 **All checks passed!** This PR is ready for review.\n\n';
+          } else {
+            comment += '⚠️ **Some checks failed.** Please review and fix the issues above.\n\n';
+          }
           comment += '*This comment was automatically generated by the PR validation workflow.*';
           
-          github.rest.issues.createComment({
-            issue_number: context.issue.number,
-            owner: context.repo.owner,
-            repo: context.repo.repo,
-            body: comment
-          });
+          try {
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });
+            console.log('Successfully posted PR comment');
+          } catch (error) {
+            console.error('Failed to post PR comment:', error.message);
+            core.setFailed(`Failed to post PR comment: ${error.message}`);
+          }
