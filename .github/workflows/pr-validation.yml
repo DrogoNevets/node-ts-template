@@ -34,9 +34,11 @@ jobs:
         git merge-tree $(git merge-base HEAD ${{ github.event.pull_request.base.sha }}) HEAD ${{ github.event.pull_request.base.sha }} | grep -q "<<<<<" && exit 1 || exit 0
         
     - name: Run TypeScript compilation
+      id: typescript
       run: yarn build
       
     - name: Run linting with error reporting
+      id: lint
       run: |
         yarn lint 2>&1 | tee lint-results.txt
         if [ ${PIPESTATUS[0]} -ne 0 ]; then
@@ -47,6 +49,7 @@ jobs:
         fi
         
     - name: Run formatting check
+      id: format
       run: |
         yarn format:check 2>&1 | tee format-results.txt
         if [ ${PIPESTATUS[0]} -ne 0 ]; then
@@ -58,6 +61,7 @@ jobs:
         fi
         
     - name: Run tests with coverage
+      id: test
       run: |
         yarn test:ci 2>&1 | tee test-results.txt
         if [ ${PIPESTATUS[0]} -ne 0 ]; then
@@ -68,6 +72,7 @@ jobs:
         fi
         
     - name: Check coverage thresholds
+      id: coverage
       run: |
         coverage_lines=$(grep -oP 'Lines\s*:\s*\K[0-9.]+(?=%)' coverage/lcov-report/index.html | head -1)
         coverage_functions=$(grep -oP 'Functions\s*:\s*\K[0-9.]+(?=%)' coverage/lcov-report/index.html | head -1)
@@ -92,6 +97,7 @@ jobs:
         fi
         
     - name: Validate package.json
+      id: package
       run: |
         node -e "
           const pkg = require('./package.json');
@@ -132,89 +138,82 @@ jobs:
             return null;
           }
           
-          // Get job conclusion from GitHub API
-          async function getJobStatus() {
-            try {
-              const { data: runs } = await github.rest.actions.listWorkflowRunsForRepo({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                workflow_id: 'pr-validation.yml',
-                head_sha: context.sha,
-                per_page: 1
-              });
-              
-              if (runs.workflow_runs.length > 0) {
-                const runId = runs.workflow_runs[0].id;
-                const { data: jobs } = await github.rest.actions.listJobsForWorkflowRun({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  run_id: runId
-                });
-                
-                const job = jobs.jobs.find(j => j.name === 'pr-validation');
-                return job ? job.steps : [];
-              }
-            } catch (error) {
-              console.log('Could not fetch job status from API:', error.message);
-            }
-            return [];
-          }
+          // Get step outcomes using context variables
+          const stepOutcomes = {
+            'typescript': '${{ steps.typescript.outcome }}',
+            'lint': '${{ steps.lint.outcome }}',
+            'format': '${{ steps.format.outcome }}',
+            'test': '${{ steps.test.outcome }}',
+            'coverage': '${{ steps.coverage.outcome }}',
+            'package': '${{ steps.package.outcome }}'
+          };
           
           // Helper function to determine step status
-          function getStepStatus(stepName, steps) {
-            const step = steps.find(s => s.name === stepName);
-            if (step) {
-              return step.conclusion === 'success' ? '✅ Passed' : 
-                     step.conclusion === 'failure' ? '❌ Failed' : 
-                     step.conclusion === 'skipped' ? '⏭️ Skipped' : 
-                     '⏳ Running';
+          function getStepStatus(stepId, stepName) {
+            const outcome = stepOutcomes[stepId];
+            
+            if (outcome && outcome !== '' && !outcome.includes('{{')) {
+              return outcome === 'success' ? '✅ Passed' : 
+                     outcome === 'failure' ? '❌ Failed' : 
+                     outcome === 'skipped' ? '⏭️ Skipped' : 
+                     outcome === 'cancelled' ? '🚫 Cancelled' :
+                     '❓ Unknown';
             }
             
-            // Fallback: check for specific indicators in output files
-            switch (stepName) {
-              case 'Run linting with error reporting':
+            // Fallback: check output files for error messages
+            switch (stepId) {
+              case 'lint':
                 const lintResults = safeReadFile('lint-results.txt');
-                return lintResults && lintResults.includes('✅ Linting passed') ? '✅ Passed' : '❌ Failed';
-              case 'Run formatting check':
+                if (lintResults) {
+                  return lintResults.includes('❌ Linting failed') ? '❌ Failed' : '✅ Passed';
+                }
+                return '✅ Passed';
+                
+              case 'format':
                 const formatResults = safeReadFile('format-results.txt');
-                return formatResults && formatResults.includes('✅ Code formatting check passed') ? '✅ Passed' : '❌ Failed';
-              case 'Run tests with coverage':
+                if (formatResults) {
+                  return formatResults.includes('❌ Code formatting check failed') ? '❌ Failed' : '✅ Passed';
+                }
+                return '✅ Passed';
+                
+              case 'test':
                 const testResults = safeReadFile('test-results.txt');
-                return testResults && testResults.includes('✅ All tests passed') ? '✅ Passed' : '❌ Failed';
-              case 'Check coverage thresholds':
+                if (testResults) {
+                  return testResults.includes('❌ Tests failed') ? '❌ Failed' : '✅ Passed';
+                }
+                return '✅ Passed';
+                
+              case 'coverage':
+                // Check both test results for coverage message and step status
                 const testResultsForCoverage = safeReadFile('test-results.txt');
-                return testResultsForCoverage && testResultsForCoverage.includes('✅ Coverage meets 100% threshold') ? '✅ Passed' : '❌ Failed';
-              case 'Run TypeScript compilation':
-                // If we get here, TypeScript compilation step completed
+                if (testResultsForCoverage) {
+                  return testResultsForCoverage.includes('❌ Coverage below 100% threshold') ? '❌ Failed' : '✅ Passed';
+                }
                 return '✅ Passed';
-              case 'Validate package.json':
-                // If we get here, package validation completed successfully
-                return '✅ Passed';
+                
               default:
-                return '✅ Passed'; // Default to passed if step completed
+                // For TypeScript compilation and package validation, if we reach here, they passed
+                return '✅ Passed';
             }
           }
           
           let comment = '## 🤖 PR Validation Results\n\n';
           
           const checks = [
-            { name: 'TypeScript Compilation', step: 'Run TypeScript compilation', icon: '🔨' },
-            { name: 'Code Linting', step: 'Run linting with error reporting', icon: '🔍' },
-            { name: 'Code Formatting', step: 'Run formatting check', icon: '💅' },
-            { name: 'Tests & Coverage', step: 'Run tests with coverage', icon: '🧪' },
-            { name: 'Coverage Thresholds', step: 'Check coverage thresholds', icon: '📊' },
-            { name: 'Package Validation', step: 'Validate package.json', icon: '📦' }
+            { name: 'TypeScript Compilation', stepId: 'typescript', icon: '🔨' },
+            { name: 'Code Linting', stepId: 'lint', icon: '🔍' },
+            { name: 'Code Formatting', stepId: 'format', icon: '💅' },
+            { name: 'Tests & Coverage', stepId: 'test', icon: '🧪' },
+            { name: 'Coverage Thresholds', stepId: 'coverage', icon: '📊' },
+            { name: 'Package Validation', stepId: 'package', icon: '📦' }
           ];
-          
-          // Try to get step status from API, fall back to file parsing
-          const steps = await getJobStatus();
           
           comment += '| Check | Status |\n';
           comment += '|-------|--------|\n';
           
           let allPassed = true;
           for (const check of checks) {
-            const status = getStepStatus(check.step, steps);
+            const status = getStepStatus(check.stepId, check.name);
             comment += `| ${check.icon} ${check.name} | ${status} |\n`;
             if (!status.includes('✅')) {
               allPassed = false;
