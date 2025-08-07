@@ -1,7 +1,7 @@
 {
   "name": "factorial",
   "version": "1.0.0",
-  "description": "",
+  "description": "A template for node.js projects using TypeScript, Jest, ESLint, and Prettier.",
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
